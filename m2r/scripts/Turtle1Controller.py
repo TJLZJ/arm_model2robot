@@ -9,8 +9,8 @@ from std_msgs.msg import Float32MultiArray
 from geometry_msgs.msg import Twist, PoseStamped, PoseWithCovarianceStamped
 from sensor_msgs.msg import Image
 
-from arm_control.msg import JointControl
-from arm_control.msg import PosCmd
+from communicationPort.msg import JointControl
+from communicationPort.msg import PosCmd
 
 
 class Turtle1Controller():
