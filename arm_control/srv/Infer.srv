@@ -1,0 +1,4 @@
+int32 infer_flag
+std_msgs/String model_info
+---
+bool success
