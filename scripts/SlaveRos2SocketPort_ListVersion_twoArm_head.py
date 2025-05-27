@@ -124,8 +124,8 @@ class ArmSlaveRos():
                 self.controller.head_control([k[1],k[0]]) # [pitch,yaw]
                 self.controller.lift_control(m)
                 self.controller.chassis_control_relative_pose(n)
-                print("lift:",d4)
-                print("car_pose",d5)
+                # print("lift:",d4)
+                # print("car_pose",d5)
 
                 rospy.sleep(0.005)
             print("send")
