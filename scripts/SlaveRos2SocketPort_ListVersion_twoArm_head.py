@@ -3,12 +3,12 @@ import rospy
 import sys
 import os
 sys.path.append('/home/arm/prj/turtle2/modules/src/model2robot/scripts')
-import rospack
-rospack = rospack.RosPack()
-rospack.list()
-rospack_path = rospack.get_path('turtle2_controller')
-sys.path.append(os.path.join(rospack_path, 'turtle2_controller'))
-from Turtle2Controller import Turtle2Controller
+sys.path.append('/home/arm/prj/turtle2/modules/src/turtle2_controller')
+# import rospkg
+# rospack = rospkg.RosPack()
+# package_path = rospack.get_path('turtle2_controller')
+# sys.path.append(os.path.join(rospack_path, 'turtle2_controller'))
+from turtle2_controller.Turtle2Controller import Turtle2Controller
 
 import json
 import socket
@@ -23,7 +23,7 @@ class ArmSlaveRos():
     ''' Arm Slave Ros Class
     '''
     def __init__(self, nodeName="ArmSlaveNode"):
-        rospy.init_node(nodeName)
+        # rospy.init_node(nodeName)
         self.bridge = CvBridge()
         self.controller = Turtle2Controller()
         self.rate1 = rospy.Rate(1)  # 1Hz
@@ -94,7 +94,8 @@ class ArmSlaveRos():
                 "follow1_joints_cur": slave1JointsCur,
                 "follow2_joints_cur": slave2JointsCur,
                 "head_pos": [head_data[1], head_data[0]],
-                "car_pose": [chassis_pose[0], chassis_pose[1], chassis_pose[5]],
+                "lift": lift_data,
+                "car_pose": [chassis_pose[0], chassis_pose[1], chassis_pose[5]]
             }
             self.SendDict(SlaveInfoBack)
 
@@ -108,19 +109,23 @@ class ArmSlaveRos():
 
             # receive cmd
             cmd = self.RecvDict()
-            print("recived")
-            
             d1 = cmd["follow1_pos"]
             d2 = cmd["follow2_pos"]
             # d3 = d["head_ops"]
             # 推理和采集时，需要使得主视角固定， 头部关节[yar,pitch] = [0.0,-1.0]
-            if "head_pos" not in cmd: cmd["head_pos"] = [[0.0,-1.0]] 
+            if "head_pos" not in cmd: cmd["head_pos"] = [[0.0,-1.0]]*len(d1)
             d3 = cmd["head_pos"]
+            d4 = cmd["lift"]
+            d5 = cmd["car_pose"]
 
-            for i, j, k in zip(d1, d2, d3):
+            for i, j, k, m, n in zip(d1, d2, d3,d4,d5):
                 # i,j 应该是 [x,y,z,roll,pitch,yaw,gripper]
                 self.controller.arms_control(i,j)
                 self.controller.head_control([k[1],k[0]]) # [pitch,yaw]
+                self.controller.lift_control(m)
+                self.controller.chassis_control_relative_pose(n)
+                print("lift:",d4)
+                print("car_pose",d5)
 
                 rospy.sleep(0.005)
             print("send")
@@ -131,4 +136,4 @@ class ArmSlaveRos():
 
 # test 
 if __name__ == "__main__":
-    pass
+    controller = Turtle2Controller()
