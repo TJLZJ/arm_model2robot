@@ -23,15 +23,14 @@ class ArmSlaveRos():
     ''' Arm Slave Ros Class
     '''
     def __init__(self, nodeName="ArmSlaveNode"):
-        # rospy.init_node(nodeName)
+        rospy.init_node(nodeName)
         self.bridge = CvBridge()
         self.controller = Turtle2Controller()
         self.rate1 = rospy.Rate(1)  # 1Hz
         self.rate100 = rospy.Rate(100)  # 100Hz
 
         self.rate1.sleep()
-        pose = self.controller.chassis.chassis_pose_data()
-        self.controller.set_virtual_zero(pose)
+        self.controller.chassis_set_current_pose_as_virtual_zero()
 
     def setRos2Socket(self, TCP_IP='192.168.1.53', TCP_PORT=57750):
         self.socket_ = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -83,7 +82,7 @@ class ArmSlaveRos():
             slave1JointsCur,slave2JointsCur = self.controller.arms_cur_data()
             slave1Joints,slave2Joints = self.controller.arms_joint_data()
             head_data = self.controller.head_data()
-            chassis_pose = self.controller.chassis.chassis_pos_euler_data()
+            chassis_pose = self.controller.chassis_pose_data()
             lift_data = self.controller.lift_data()
 
             SlaveInfoBack = {
@@ -95,7 +94,7 @@ class ArmSlaveRos():
                 "follow2_joints_cur": slave2JointsCur,
                 "head_pos": [head_data[1], head_data[0]],
                 "lift": lift_data,
-                "car_pose": [chassis_pose[0], chassis_pose[1], chassis_pose[5]]
+                "car_pose": chassis_pose,
             }
             self.SendDict(SlaveInfoBack)
 
@@ -111,24 +110,24 @@ class ArmSlaveRos():
             cmd = self.RecvDict()
             d1 = cmd["follow1_pos"]
             d2 = cmd["follow2_pos"]
-            # d3 = d["head_ops"]
             # 推理和采集时，需要使得主视角固定， 头部关节[yar,pitch] = [0.0,-1.0]
             if "head_pos" not in cmd: cmd["head_pos"] = [[0.0,-1.0]]*len(d1)
             d3 = cmd["head_pos"]
-            d4 = cmd["lift"]
-            d5 = cmd["car_pose"]
+            # d4 = cmd["lift"]
+            # d5 = cmd["car_pose"]
 
-            for i, j, k, m, n in zip(d1, d2, d3,d4,d5):
+            # for i, j, k, m, n in zip(d1, d2, d3, d4, d5):
+            for i, j, k in zip(d1, d2, d3):
                 # i,j 应该是 [x,y,z,roll,pitch,yaw,gripper]
                 self.controller.arms_control(i,j)
                 self.controller.head_control([k[1],k[0]]) # [pitch,yaw]
-                self.controller.lift_control(m)
-                self.controller.chassis_control_relative_pose(n)
+                # self.controller.lift_control(m)
+                # self.controller.chassis_control_relative_pose(n)
                 # print("lift:",d4)
                 # print("car_pose",d5)
 
                 rospy.sleep(0.005)
-            print("send")
+
             time.sleep(0.01)
             # rospy.sleep(0.3)
 
