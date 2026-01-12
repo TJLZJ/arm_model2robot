@@ -38,14 +38,23 @@ def main():
         rospy.logerr("Failed to get current poses, aborting reset.")
         return
 
+    start1[6] = 5.0  # Open gripper
+    start2[6] = 5.0  # Open gripper
+    pub1.publish(_to_msg(start1))
+    pub2.publish(_to_msg(start2))
+    rospy.sleep(1.0)  # Allow time for gripper to open
+
     target = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0]
-    steps = 100
+    steps = 75
     rospy.loginfo("Resetting arms to %s in %d steps (~%.1fs)", target, steps, steps / 50.0)
 
     for pose1, pose2 in zip(_interpolate(start1, target, steps), _interpolate(start2, target, steps)):
         pub1.publish(_to_msg(pose1))
         pub2.publish(_to_msg(pose2))
         rate.sleep()
+
+    pub1.publish(_to_msg([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) # close gripper
+    pub2.publish(_to_msg([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) # close gripper
 
     rospy.loginfo("reset_arm complete.")
 
