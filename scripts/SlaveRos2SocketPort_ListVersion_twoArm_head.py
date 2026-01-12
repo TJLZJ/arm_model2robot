@@ -25,22 +25,24 @@ import plotly.graph_objects as go
 class ArmSlaveRos():
     ''' Arm Slave Ros Class
     '''
-    def __init__(self, nodeName="ArmSlaveNode"):
+    def __init__(self, nodeName="ArmSlaveNode", enable_gradio=False):
         rospy.init_node(nodeName)
         self.bridge = CvBridge()
         self.controller = Turtle2Controller()
         self.rate1 = rospy.Rate(1)  # 1Hz
         self.rate100 = rospy.Rate(100)  # 100Hz
+        self.enable_gradio = enable_gradio
 
-        # 可视化缓冲：分离目标与实测，按 step 轴存储
-        self._target_buf = deque(maxlen=4000)  # (step, left_target, right_target)
-        self._actual_buf = deque(maxlen=4000)  # (step, left_actual, right_actual)
-        self._step_target = 0
-        self._step_actual = 0
-        self._viz_lock = threading.Lock()
+        if enable_gradio:
+            # 可视化缓冲：分离目标与实测，按 step 轴存储
+            self._target_buf = deque(maxlen=1000)  # (step, left_target, right_target)
+            self._actual_buf = deque(maxlen=1000)  # (step, left_actual, right_actual)
+            self._step_target = 0
+            self._step_actual = 0
+            self._viz_lock = threading.Lock()
 
-        # 启动 Gradio 界面（非阻塞）
-        threading.Thread(target=self._launch_gradio, daemon=True).start()
+            # 启动 Gradio 界面（非阻塞）
+            threading.Thread(target=self._launch_gradio, daemon=True).start()
 
         self.rate1.sleep()
         self.controller.chassis_set_current_pose_as_virtual_zero()
@@ -123,30 +125,33 @@ class ArmSlaveRos():
             cmd = self.RecvDict()
             d1 = cmd["follow1_pos"]
             d2 = cmd["follow2_pos"]
-            # 推理和采集时，需要使得主视角固定， 头部关节[yar,pitch] = [0.0,-1.0]
-            if "head_pos" not in cmd: cmd["head_pos"] = [[0.0,-1.0]]*len(d1)
+            for k in ["head_pos", "lift", "car_pose"]:
+                if k not in cmd:
+                    cmd[k] = [None]*len(d1)
             d3 = cmd["head_pos"]
-            # d4 = cmd["lift"]
-            # d5 = cmd["car_pose"]
+            d4 = cmd["lift"]
+            d5 = cmd["car_pose"]
 
-            # 目标序列提前写入可视化队列（step 轴基于当前最大 step）
-            self._push_target_batch(d1, d2)
+            if self.enable_gradio:
+                # 目标序列提前写入可视化队列（step 轴基于当前最大 step）
+                self._push_target_batch(d1, d2)
 
-            # for i, j, k, m, n in zip(d1, d2, d3, d4, d5):
-            for i, j, k in zip(d1, d2, d3):
+            for i, j, k, m, n in zip(d1, d2, d3, d4, d5):
                 # i,j 应该是 [x,y,z,roll,pitch,yaw,gripper]
                 self.controller.arms_control(i,j)
-                self.controller.head_control([k[1],k[0]]) # [pitch,yaw]
-                # self.controller.lift_control(m)
-                # self.controller.chassis_control_relative_pose(n)
-                # print("lift:",d4)
-                # print("car_pose",d5)
+                if k is not None:
+                    self.controller.head_control([k[1],k[0]]) # [pitch,yaw]
+                if m is not None:
+                    self.controller.lift_control(m)
+                if n is not None:
+                    self.controller.chassis_control_relative_pose(n)
+                
+                rospy.sleep(0.016)  # approx 60Hz
 
-                rospy.sleep(0.005)
-
-                # 记录当前执行步的实测值（目标已在批次写入），step 与执行对齐
-                actual_left, actual_right = self.controller.arms_data()
-                self._push_actual_sample(actual_left=actual_left, actual_right=actual_right)
+                if self.enable_gradio:
+                    # 记录当前执行步的实测值（目标已在批次写入），step 与执行对齐
+                    actual_left, actual_right = self.controller.arms_data()
+                    self._push_actual_sample(actual_left=actual_left, actual_right=actual_right)
 
             time.sleep(0.01)
             # rospy.sleep(0.3)
@@ -179,8 +184,8 @@ class ArmSlaveRos():
                     plot_right_xyz = gr.Plot(label="Right Arm XYZ")
                     plot_right_rpy = gr.Plot(label="Right Arm RPY")
             def build_figures():
-                window_len = 4000
-                sample_k = 2
+                window_len = 1000
+                sample_k = 2  # 采样间隔，减少绘图数据量
                 with self._viz_lock:
                     tgt_data = list(self._target_buf)
                     act_data = list(self._actual_buf)
@@ -216,32 +221,15 @@ class ArmSlaveRos():
                     return fig
 
                 # x 轴窗口：默认 0-window_len，超过则显示最近 window_len 个 step
-                max_step = max(max(act_steps), max(tgt_steps))
+                max_step = max(max(act_steps) if act_steps else 0, max(tgt_steps))
                 x0 = max(0, max_step - window_len)
                 x1 = max(window_len, max_step)
 
-                def filter_sample(steps, vals):
-                    new_s, new_v = [], []
-                    cnt = 0
-                    for s, v in zip(steps, vals):
-                        if s < x0:
-                            continue
-                        if cnt % sample_k == 0:
-                            new_s.append(s)
-                            new_v.append(v)
-                        cnt += 1
-                    return new_s, new_v
+                fig_l_xyz = fig_three([row[:3] for row in act_l], [row[:3] for row in tgt_l], act_steps, tgt_steps, ["x", "y", "z"], "Left XYZ")
+                fig_l_rpy = fig_three([row[3:6] for row in act_l], [row[3:6] for row in tgt_l], act_steps, tgt_steps, ["roll", "pitch", "yaw"], "Left RPY")
 
-                act_steps_f, act_l_f = filter_sample(act_steps, [row for row in act_l])
-                tgt_steps_f, tgt_l_f = filter_sample(tgt_steps, [row for row in tgt_l])
-                act_steps_r_f, act_r_f = filter_sample(act_steps, [row for row in act_r])
-                tgt_steps_r_f, tgt_r_f = filter_sample(tgt_steps, [row for row in tgt_r])
-
-                fig_l_xyz = fig_three([row[:3] for row in act_l_f], [row[:3] for row in tgt_l_f], act_steps_f, tgt_steps_f, ["x", "y", "z"], "Left XYZ")
-                fig_l_rpy = fig_three([row[3:6] for row in act_l_f], [row[3:6] for row in tgt_l_f], act_steps_f, tgt_steps_f, ["roll", "pitch", "yaw"], "Left RPY")
-
-                fig_r_xyz = fig_three([row[:3] for row in act_r_f], [row[:3] for row in tgt_r_f], act_steps_r_f, tgt_steps_r_f, ["x", "y", "z"], "Right XYZ")
-                fig_r_rpy = fig_three([row[3:6] for row in act_r_f], [row[3:6] for row in tgt_r_f], act_steps_r_f, tgt_steps_r_f, ["roll", "pitch", "yaw"], "Right RPY")       
+                fig_r_xyz = fig_three([row[:3] for row in act_r], [row[:3] for row in tgt_r], act_steps, tgt_steps, ["x", "y", "z"], "Right XYZ")
+                fig_r_rpy = fig_three([row[3:6] for row in act_r], [row[3:6] for row in tgt_r], act_steps, tgt_steps, ["roll", "pitch", "yaw"], "Right RPY")       
                 
 
                 for fig in (fig_l_xyz, fig_l_rpy, fig_r_xyz, fig_r_rpy):
@@ -258,7 +246,7 @@ class ArmSlaveRos():
                     plot_left_xyz, plot_left_rpy,
                     plot_right_xyz, plot_right_rpy,
                 ],
-                every=0.1,
+                every=0.5,
             )
 
         demo.launch(server_name="0.0.0.0", server_port=7860, share=False, show_error=True, prevent_thread_lock=True)
