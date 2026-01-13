@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+import rospy
+import sys
+import os
+sys.path.append('/home/arm/prj/turtle2/modules/src/model2robot/scripts')
+sys.path.append('/home/arm/prj/turtle2/modules/src/turtle2_controller')
+# import rospkg
+# rospack = rospkg.RosPack()
+# package_path = rospack.get_path('turtle2_controller')
+# sys.path.append(os.path.join(rospack_path, 'turtle2_controller'))
+from turtle2_controller.Turtle2Controller import Turtle2Controller
+
+import json
+import socket
+import cv2
+from cv_bridge import CvBridge
+import numpy as np
+import time
+import struct,threading
+import signal
+from collections import deque
+import gradio as gr
+import plotly.graph_objects as go
+import argparse
+
+
+class ArmSlaveRos():
+    ''' Arm Slave Ros Class
+    '''
+    def __init__(self, nodeName="ArmSlaveNode", enable_gradio=False, queue_threshold=10):
+        # 禁用默认 SIGINT 处理，使用自定义两阶段退出
+        rospy.init_node(nodeName, disable_signals=True)
+        self.bridge = CvBridge()
+        self.controller = Turtle2Controller()
+        self.rate1 = rospy.Rate(1)  # 1Hz
+        self.rate100 = rospy.Rate(100)  # 100Hz
+        self.enable_gradio = enable_gradio
+        self.queue_threshold = int(queue_threshold)
+
+        self._sigint_count = 1 + int(enable_gradio)  # Gradio 模式下首次 Ctrl+C 不退出
+
+        # 动作执行队列与同步原语
+        self.action_queue = deque()
+        self._queue_lock = threading.Lock()
+        self._fetch_lock = threading.Lock()  # 控制仅一次外部请求
+        self._fetching = False
+        self._first_recv = False
+
+        # 定时器占位（在 start_async 中创建）
+        self._exec_timer = None
+        self._filler_timer = None
+
+        if enable_gradio:
+            # 可视化缓冲：分离目标与实测，按 step 轴存储
+            self._target_buf = deque(maxlen=1000)  # (step, left_target, right_target)
+            self._actual_buf = deque(maxlen=1000)  # (step, left_actual, right_actual)
+            self._step_target = 0
+            self._step_actual = 0
+            self._chunk_steps = deque(maxlen=50)  # step positions for action chunks
+            self._viz_lock = threading.Lock()
+
+            # 启动 Gradio 界面（非阻塞）
+            threading.Thread(target=self._launch_gradio, daemon=True).start()
+
+        self.rate1.sleep()
+        self.controller.chassis_set_current_pose_as_virtual_zero()
+
+        # 设置 SIGINT 处理：第一次仅停定时器，第二次退出
+        signal.signal(signal.SIGINT, self._handle_sigint)
+
+    def setRos2Socket(self, TCP_IP='192.168.1.53', TCP_PORT=57750):
+        self.socket_ = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket_.setblocking(True) # communication blocking
+        self.socket_.connect((TCP_IP, TCP_PORT))
+        time.sleep(1)
+
+    def recv_all(self, count):
+        print('count:', count)
+        buf = b''
+        while count:
+            newbuf = self.socket_.recv(count)
+            if not newbuf: return None
+            buf += newbuf
+            count -= len(newbuf)
+        return buf
+    
+    def SendDict(self, data):
+        # 判断是不是字典
+        if not isinstance(data, dict):
+            raise ValueError("Data must be a dictionary")
+        data_str = json.dumps(data)
+        data_bytes = data_str.encode('utf-8')
+        self.socket_.sendall(struct.pack('<L', len(data_bytes)))
+        self.socket_.sendall(data_bytes)
+    
+    def RecvDict(self):
+        data_size = self.socket_.recv(4)
+        if not data_size:
+            return None
+        data_size = struct.unpack('<L', data_size)[0]
+        
+        data = self.recv_all(data_size)
+        if data is None: return None
+        data_str = data.decode('utf-8')
+        return json.loads(data_str)
+
+    def SendImage(self, ros_image):
+        cv_image = self.bridge.imgmsg_to_cv2(ros_image, "bgr8")
+        image_bytes = cv2.imencode('.jpg', cv_image)[1].tobytes()
+        image_size = len(image_bytes)
+        self.socket_.sendall(struct.pack('<L', image_size))
+        self.socket_.sendall(image_bytes)
+
+    # ===== 异步运行：60Hz 执行器 + 100Hz 队列补充器 =====
+    def start_async(self):
+        # 60Hz 执行动作
+        self._exec_timer = rospy.Timer(rospy.Duration(1.0/60.0), self._exec_cb)
+        # 100Hz 检测队列并向 VLA 请求动作
+        self._filler_timer = rospy.Timer(rospy.Duration(1.0/100.0), self._filler_cb)
+        # 自定义 SIGINT：首次 Ctrl+C 停定时器保持 Gradio，第二次退出
+        while self._sigint_count > 0 and not rospy.is_shutdown():
+            time.sleep(0.2)
+
+    def _handle_sigint(self, signum, frame):
+        self._sigint_count -= 1
+        if self._sigint_count == 1:
+            rospy.loginfo("Ctrl+C detected: stopping timers, Gradio stays up. Press Ctrl+C again to exit.")
+            self._exec_timer.shutdown()
+            self._filler_timer.shutdown()
+
+    def _exec_cb(self, event):
+        # 每次 tick 执行一个动作（若有）
+        item = None
+        with self._queue_lock:
+            if self.action_queue:
+                item = self.action_queue.popleft()
+        if item is None:
+            if self._first_recv:
+                rospy.logwarn("Action queue empty at exec tick")
+            return
+
+        left, right, head, lift, car = item
+        self.controller.arms_control(left, right)
+        if head is not None:
+            self.controller.head_control([head[1], head[0]])
+        if lift is not None:
+            self.controller.lift_control(lift)
+        if car is not None:
+            self.controller.chassis_control_relative_pose(car)
+
+        if self.enable_gradio:
+            actual_left, actual_right = self.controller.arms_data()
+            self._push_actual_sample(actual_left=actual_left, actual_right=actual_right)
+
+    def _filler_cb(self, event):
+        # 若队列长度不足，尝试触发一次获取（放到后台线程，避免阻塞）
+        with self._queue_lock:
+            qlen = len(self.action_queue)
+        if qlen > self.queue_threshold:
+            return
+
+        # 控制仅一次并发获取
+        with self._fetch_lock:
+            if self._fetching:
+                return
+            self._fetching = True
+        threading.Thread(target=self._fetch_and_enqueue, daemon=True).start()
+
+    def _fetch_and_enqueue(self):
+        try:
+            # 采集观测
+            slave1EndPos, slave2EndPos = self.controller.arms_data()
+            slave1JointsCur, slave2JointsCur = self.controller.arms_cur_data()
+            slave1Joints, slave2Joints = self.controller.arms_joint_data()
+            head_data = self.controller.head_data()
+            chassis_pose = self.controller.chassis_pose_data()
+            lift_data = self.controller.lift_data()
+
+            obs = {
+                "follow1_pos": slave1EndPos,
+                "follow1_joints": slave1Joints,
+                "follow2_pos": slave2EndPos,
+                "follow2_joints": slave2Joints,
+                "follow1_joints_cur": slave1JointsCur,
+                "follow2_joints_cur": slave2JointsCur,
+                "head_pos": [head_data[1], head_data[0]],
+                "lift": lift_data,
+                "car_pose": chassis_pose,
+            }
+            self.SendDict(obs)
+
+            # 发送多路相机
+            image1 = self.controller.cam.image1Data
+            image2 = self.controller.cam.image2Data
+            image3 = self.controller.cam.image3Data
+            self.SendImage(image1)
+            self.SendImage(image2)
+            self.SendImage(image3)
+
+            # 接收 VLA 指令序列
+            cmd = self.RecvDict()
+            if cmd is None:
+                rospy.logwarn("Received empty command from web server")
+                return
+
+            d1 = cmd["follow1_pos"][self.queue_threshold:]
+            d2 = cmd["follow2_pos"][self.queue_threshold:]
+
+            for k in ["head_pos", "lift", "car_pose"]:
+                if k not in cmd:
+                    cmd[k] = [None] * len(d1)
+            d3 = cmd["head_pos"]
+            d4 = cmd["lift"]
+            d5 = cmd["car_pose"]
+
+            # 可视化：写入目标批次
+            if self.enable_gradio and d1 and d2:
+                self._push_target_batch(d1, d2)
+
+            # 入队
+            new_items = []
+            for l, r, h, lf, c in zip(d1, d2, d3, d4, d5):
+                new_items.append((l, r, h, lf, c))
+            with self._queue_lock:
+                self.action_queue.extend(new_items)
+
+        except Exception as e:
+            rospy.logerr(f"Fetch/Enqueue error: {e}")
+        
+        finally:
+            with self._fetch_lock:
+                self._fetching = False
+                self._first_recv = True
+
+    # ===== 可视化相关 =====
+    def _push_target_batch(self, target_left_list, target_right_list):
+        with self._viz_lock:
+            start = max(self._step_target, self._step_actual)
+            chunk_start = start + 1
+            for idx, (lt, rt) in enumerate(zip(target_left_list, target_right_list)):
+                step = start + idx + 1
+                self._target_buf.append((step, lt, rt))
+                self._step_target = step
+            # 标记新的 action chunk 起点
+            if not self._chunk_steps or self._chunk_steps[-1] != chunk_start:
+                self._chunk_steps.append(chunk_start)
+
+    def _push_actual_sample(self, actual_left, actual_right):
+        with self._viz_lock:
+            self._step_actual += 1
+            step = self._step_actual
+            self._actual_buf.append((step, actual_left, actual_right))
+
+    def _launch_gradio(self):
+        with gr.Blocks(title="Arm Live Plot") as demo:
+            gr.Markdown("## 双臂实时执行 vs 目标 (step 轴)")
+            with gr.Row(variant='compact'):
+                with gr.Column(variant='compact'):
+                    plot_left_xyz = gr.Plot(label="Left Arm XYZ")
+                    plot_left_rpy = gr.Plot(label="Left Arm RPY")
+                with gr.Column(variant='compact'):
+                    plot_right_xyz = gr.Plot(label="Right Arm XYZ")
+                    plot_right_rpy = gr.Plot(label="Right Arm RPY")
+            def build_figures():
+                window_len = 1000
+                sample_k = 2  # 采样间隔，减少绘图数据量
+                with self._viz_lock:
+                    tgt_data = list(self._target_buf)
+                    act_data = list(self._actual_buf)
+                    chunk_marks = list(self._chunk_steps)
+                if not tgt_data and not act_data:
+                    return [go.Figure() for _ in range(4)]
+                
+                def _normalize(buf):
+                    steps = []
+                    vals = []
+                    for step, data in buf:
+                        steps.append(float(step))
+                        row = [None] * 7
+                        for j, v in enumerate(list(data)[:7]):
+                            row[j] = float(v)
+                        vals.append(row)
+                    return steps, vals
+
+                tgt_steps, tgt_l = _normalize([(s, l) for s, l, _ in tgt_data]) if tgt_data else ([], [])
+                _, tgt_r = _normalize([(s, r) for s, _, r in tgt_data]) if tgt_data else ([], [])
+                act_steps, act_l = _normalize([(s, l) for s, l, _ in act_data]) if act_data else ([], [])
+                _, act_r = _normalize([(s, r) for s, _, r in act_data]) if act_data else ([], [])
+
+                # x 轴窗口：默认 0-window_len，超过则显示最近 window_len 个 step
+                max_step = max(max(act_steps) if act_steps else 0, max(tgt_steps))
+                x0 = max(0, max_step - window_len)
+                x1 = max(window_len, max_step)
+
+                def fig_three(act_vals, tgt_vals, act_steps_in, tgt_steps_in, labels, title):
+                    fig = go.Figure()
+                    colors = {"x": "red", "y": "green", "z": "blue", "roll": "red", "pitch": "green", "yaw": "blue"}
+                    light_colors = {"x": "salmon", "y": "lightgreen", "z": "lightskyblue", 
+                                    "roll": "salmon", "pitch": "lightgreen", "yaw": "lightskyblue"}
+                    for x in chunk_marks:
+                        fig.add_vline(x=x, line=dict(color="white", width=1))
+                    for idx, key in enumerate(labels):
+                        if act_steps_in:
+                            y_act = [row[idx] for row in act_vals]
+                            fig.add_trace(go.Scatter(x=act_steps_in, y=y_act, mode="lines", name=f"{key} actual", line=dict(color=colors.get(key, "black"))))
+                        if tgt_steps_in:
+                            y_tgt = [row[idx] for row in tgt_vals]
+                            fig.add_trace(go.Scatter(x=tgt_steps_in, y=y_tgt, mode="lines", name=f"{key} target", line=dict(color=light_colors.get(key, "gray"))))
+                            fig.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+                    fig.update_layout(xaxis=dict(range=[x0, x1], showgrid=False))
+                    return fig
+
+                fig_l_xyz = fig_three([row[:3] for row in act_l], [row[:3] for row in tgt_l], act_steps, tgt_steps, ["x", "y", "z"], "Left XYZ")
+                fig_l_rpy = fig_three([row[3:6] for row in act_l], [row[3:6] for row in tgt_l], act_steps, tgt_steps, ["roll", "pitch", "yaw"], "Left RPY")
+
+                fig_r_xyz = fig_three([row[:3] for row in act_r], [row[:3] for row in tgt_r], act_steps, tgt_steps, ["x", "y", "z"], "Right XYZ")
+                fig_r_rpy = fig_three([row[3:6] for row in act_r], [row[3:6] for row in tgt_r], act_steps, tgt_steps, ["roll", "pitch", "yaw"], "Right RPY")       
+                      
+                return [fig_l_xyz, fig_l_rpy, fig_r_xyz, fig_r_rpy]
+
+            # 自动刷新，每 0.1s (10Hz)
+            demo.queue(concurrency_count=1)
+            demo.load(
+                fn=build_figures,
+                inputs=None,
+                outputs=[
+                    plot_left_xyz, plot_left_rpy,
+                    plot_right_xyz, plot_right_rpy,
+                ],
+                every=0.5,
+            )
+
+        demo.launch(server_name="0.0.0.0", server_port=7860, share=False, show_error=True, prevent_thread_lock=True)
+
+# test 
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description="Arm socket bridge")
+    parser.add_argument("--enable-gradio", action="store_true", help="Enable Gradio visualization dashboard")
+    parser.add_argument("--queue-threshold", type=int, default=10, help="Max queue length before requesting more actions")
+    parser.add_argument("--server-ip", type=str, default="192.168.77.58", help="VLA server IP")
+    parser.add_argument("--server-port", type=int, default=57770, help="VLA server port")
+    args = parser.parse_args()
+
+    arm = ArmSlaveRos(enable_gradio=args.enable_gradio, queue_threshold=args.queue_threshold)
+    arm.setRos2Socket(args.server_ip, args.server_port)
+    arm.start_async()
+
