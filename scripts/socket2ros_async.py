@@ -1,33 +1,71 @@
 #!/usr/bin/env python3
-import rospy
 import sys
-import os
 sys.path.append('/home/arm/prj/turtle2/modules/src/model2robot/scripts')
 sys.path.append('/home/arm/prj/turtle2/modules/src/turtle2_controller')
+
 # import rospkg
 # rospack = rospkg.RosPack()
 # package_path = rospack.get_path('turtle2_controller')
 # sys.path.append(os.path.join(rospack_path, 'turtle2_controller'))
 from turtle2_controller.Turtle2Controller import Turtle2Controller
 
+import rospy
+from cv_bridge import CvBridge
+
+import time
 import json
 import socket
-import cv2
-from cv_bridge import CvBridge
-import numpy as np
-import time
-import struct,threading
+import struct
+import argparse
 import signal
+import threading
 from collections import deque
+
+import cv2
+import numpy as np
+from scipy.spatial.transform import Rotation as R
+
 import gradio as gr
 import plotly.graph_objects as go
-import argparse
 
+def interpolates_actions(actions, factor):
+    """
+    actions_shape: [num_actions, action_dim] (其中 action_dim 包含 [x, y, z, roll, pitch, yaw, gripper])
+    """
+    num_actions, action_dim = actions.shape
+    target_num_actions = factor * (num_actions - 1) + 1
+   
+    original_indices = np.linspace(0, num_actions - 1, num_actions)
+    target_indices = np.linspace(0, num_actions - 1, target_num_actions)
+    interpolated_actions = np.zeros((target_num_actions, action_dim))
+
+    # 对[x, y, z, gripper]使用线性插值
+    for i in range(3):
+        interpolated_actions[:, i] = np.interp(target_indices, original_indices, actions[:, i])
+    interpolated_actions[:, -1] = np.interp(target_indices, original_indices, actions[:, -1])
+    
+    # 将欧拉角转换为四元数, 对四元数进行球面插值
+    quaternions = R.from_euler('xyz', actions[:, 3:6]).as_quat()  # shape: [num_actions, 4]
+    interpolated_quats = np.zeros((target_num_actions, 4))
+    for i in range(4):  # 对四元数的每个分量进行插值
+        interpolated_quats[:, i] = np.interp(target_indices, original_indices, quaternions[:, i])
+    interpolated_quats = interpolated_quats / np.linalg.norm(interpolated_quats, axis=1, keepdims=True)
+    interpolated_eulers = R.from_quat(interpolated_quats).as_euler('xyz')  # shape: [target_num_actions, 3]
+    interpolated_actions[:, 3:6] = interpolated_eulers
+    
+    return interpolated_actions
 
 class ArmSlaveRos():
     ''' Arm Slave Ros Class
     '''
-    def __init__(self, nodeName="ArmSlaveNode", enable_gradio=False, queue_threshold=10):
+    def __init__(
+            self, 
+            nodeName="ArmSlaveNode", 
+            enable_gradio=False, 
+            state_history_size=5,
+            state_future_size=3,
+            actions_factor=3,
+        ):
         # 禁用默认 SIGINT 处理，使用自定义两阶段退出
         rospy.init_node(nodeName, disable_signals=True)
         self.bridge = CvBridge()
@@ -35,16 +73,20 @@ class ArmSlaveRos():
         self.rate1 = rospy.Rate(1)  # 1Hz
         self.rate100 = rospy.Rate(100)  # 100Hz
         self.enable_gradio = enable_gradio
-        self.queue_threshold = int(queue_threshold)
-
+        self.state_history_size = state_history_size
+        self.state_future_size = state_future_size
+        self.actions_factor = actions_factor
+        
         self._sigint_count = 1 + int(enable_gradio)  # Gradio 模式下首次 Ctrl+C 不退出
 
         # 动作执行队列与同步原语
         self.action_queue = deque()
+        self.obs_queue = deque(maxlen=100)  # 跟 VLA 动作同频率存储数据, deque of dict
         self._queue_lock = threading.Lock()
         self._fetch_lock = threading.Lock()  # 控制仅一次外部请求
         self._fetching = False
-        self._first_recv = False
+        self._fetch_tick = actions_factor * state_future_size  # 当 action_queue 长度等于此值时触发获取
+        self._first_recv = True
 
         # 定时器占位（在 start_async 中创建）
         self._exec_timer = None
@@ -111,12 +153,12 @@ class ArmSlaveRos():
         self.socket_.sendall(struct.pack('<L', image_size))
         self.socket_.sendall(image_bytes)
 
-    # ===== 异步运行：60Hz 执行器 + 100Hz 队列补充器 =====
+    # ===== 异步运行：60Hz 执行器 + 120Hz 队列补充器 =====
     def start_async(self):
         # 60Hz 执行动作
         self._exec_timer = rospy.Timer(rospy.Duration(1.0/60.0), self._exec_cb)
-        # 100Hz 检测队列并向 VLA 请求动作
-        self._filler_timer = rospy.Timer(rospy.Duration(1.0/100.0), self._filler_cb)
+        # 120Hz 检测队列并向 VLA 请求动作
+        self._filler_timer = rospy.Timer(rospy.Duration(1.0/120.0), self._filler_cb)
         # 自定义 SIGINT：首次 Ctrl+C 停定时器保持 Gradio，第二次退出
         while self._sigint_count > 0 and not rospy.is_shutdown():
             time.sleep(0.2)
@@ -130,16 +172,26 @@ class ArmSlaveRos():
 
     def _exec_cb(self, event):
         # 每次 tick 执行一个动作（若有）
-        item = None
+        action = None
+        save_obs = len(self.action_queue) % self.actions_factor == 1 # 跟 VLA 动作同频率存储数据 
+        if save_obs:
+            slave1EndPos, slave2EndPos = self.controller.arms_data()
+                
         with self._queue_lock:
+            # 同步观测和执行
+            if save_obs:
+                self.obs_queue.append({
+                    "follow1_pos": slave1EndPos,
+                    "follow2_pos": slave2EndPos,
+                })
             if self.action_queue:
-                item = self.action_queue.popleft()
-        if item is None:
-            if self._first_recv:
+                action = self.action_queue.popleft()
+        if action is None:
+            if not self._first_recv:
                 rospy.logwarn("Action queue empty at exec tick")
             return
 
-        left, right, head, lift, car = item
+        left, right, head, lift, car = action
         self.controller.arms_control(left, right)
         if head is not None:
             self.controller.head_control([head[1], head[0]])
@@ -156,7 +208,7 @@ class ArmSlaveRos():
         # 若队列长度不足，尝试触发一次获取（放到后台线程，避免阻塞）
         with self._queue_lock:
             qlen = len(self.action_queue)
-        if qlen > self.queue_threshold:
+        if qlen > self._fetch_tick:
             return
 
         # 控制仅一次并发获取
@@ -166,71 +218,91 @@ class ArmSlaveRos():
             self._fetching = True
         threading.Thread(target=self._fetch_and_enqueue, daemon=True).start()
 
+    def _get_obs(self):
+        """
+        从 self.obs_queue 中获取最近 state_history_size + 1 帧观测，如果不足则用最早的帧补齐。
+        """
+        obs = {
+            "follow1_pos": [],
+            "follow2_pos": [],
+        }
+
+        with self._queue_lock:
+            if not self._first_recv:
+                if len(self.action_queue) < self._fetch_tick:
+                    rospy.logwarn(f"Obs fetch: action queue length below threshold, {len(self.action_queue)} < {self._fetch_tick}")
+                obs_list = list(self.obs_queue)[-(self.state_history_size+1):]
+            else:
+                slave1EndPos, slave2EndPos = self.controller.arms_data()
+                obs_list = [{
+                    "follow1_pos": slave1EndPos,
+                    "follow2_pos": slave2EndPos,
+                }]
+
+        if len(obs_list) < self.state_history_size + 1:
+            obs_list = [obs_list[0]] * (self.state_history_size + 1 - len(obs_list)) + obs_list
+
+        for o in obs_list:
+            obs["follow1_pos"].append(o["follow1_pos"])
+            obs["follow2_pos"].append(o["follow2_pos"])
+
+        return obs
+
     def _fetch_and_enqueue(self):
-        try:
-            # 采集观测
-            slave1EndPos, slave2EndPos = self.controller.arms_data()
-            slave1JointsCur, slave2JointsCur = self.controller.arms_cur_data()
-            slave1Joints, slave2Joints = self.controller.arms_joint_data()
-            head_data = self.controller.head_data()
-            chassis_pose = self.controller.chassis_pose_data()
-            lift_data = self.controller.lift_data()
+        obs = self._get_obs()
+        self.SendDict(obs)
 
-            obs = {
-                "follow1_pos": slave1EndPos,
-                "follow1_joints": slave1Joints,
-                "follow2_pos": slave2EndPos,
-                "follow2_joints": slave2Joints,
-                "follow1_joints_cur": slave1JointsCur,
-                "follow2_joints_cur": slave2JointsCur,
-                "head_pos": [head_data[1], head_data[0]],
-                "lift": lift_data,
-                "car_pose": chassis_pose,
-            }
-            self.SendDict(obs)
+        # 发送多路相机
+        image1 = self.controller.cam.image1Data
+        image2 = self.controller.cam.image2Data
+        image3 = self.controller.cam.image3Data
+        self.SendImage(image1)
+        self.SendImage(image2)
+        self.SendImage(image3)
 
-            # 发送多路相机
-            image1 = self.controller.cam.image1Data
-            image2 = self.controller.cam.image2Data
-            image3 = self.controller.cam.image3Data
-            self.SendImage(image1)
-            self.SendImage(image2)
-            self.SendImage(image3)
+        # 接收 VLA 指令序列
+        cmd = self.RecvDict()
+        if cmd is None:
+            rospy.logwarn("Received empty command from web server")
+            return
 
-            # 接收 VLA 指令序列
-            cmd = self.RecvDict()
-            if cmd is None:
-                rospy.logwarn("Received empty command from web server")
-                return
+        d1 = cmd["follow1_pos"]
+        d2 = cmd["follow2_pos"]
 
-            d1 = cmd["follow1_pos"][self.queue_threshold:]
-            d2 = cmd["follow2_pos"][self.queue_threshold:]
+        if not self.action_queue:
+            d1_prev = obs["follow1_pos"][-1]
+            d2_prev = obs["follow2_pos"][-1]
+        else:
+            d1_prev, d2_prev = self.action_queue[-1][:2]
+        d1 = np.concatenate(([d1_prev], d1), axis=0)
+        d2 = np.concatenate(([d2_prev], d2), axis=0)
+        d1 = interpolates_actions(d1, self.actions_factor)
+        d2 = interpolates_actions(d2, self.actions_factor)
+        d1 = d1[1:]
+        d2 = d2[1:]
+        # todo: 插值至所需动作数
 
-            for k in ["head_pos", "lift", "car_pose"]:
-                if k not in cmd:
-                    cmd[k] = [None] * len(d1)
-            d3 = cmd["head_pos"]
-            d4 = cmd["lift"]
-            d5 = cmd["car_pose"]
+        for k in ["head_pos", "lift", "car_pose"]:
+            if k not in cmd:
+                cmd[k] = [None] * len(d1)
+        d3 = cmd["head_pos"]
+        d4 = cmd["lift"]
+        d5 = cmd["car_pose"]
 
-            # 可视化：写入目标批次
-            if self.enable_gradio and d1 and d2:
-                self._push_target_batch(d1, d2)
+        # 可视化：写入目标批次
+        if self.enable_gradio:
+            self._push_target_batch(d1, d2)
 
-            # 入队
-            new_items = []
-            for l, r, h, lf, c in zip(d1, d2, d3, d4, d5):
-                new_items.append((l, r, h, lf, c))
-            with self._queue_lock:
-                self.action_queue.extend(new_items)
+        # 入队
+        new_items = []
+        for l, r, h, lf, c in zip(d1, d2, d3, d4, d5):
+            new_items.append((l, r, h, lf, c))
+        with self._queue_lock:
+            self.action_queue.extend(new_items)
 
-        except Exception as e:
-            rospy.logerr(f"Fetch/Enqueue error: {e}")
-        
-        finally:
-            with self._fetch_lock:
-                self._fetching = False
-                self._first_recv = True
+        with self._fetch_lock:
+            self._fetching = False
+            self._first_recv = False
 
     # ===== 可视化相关 =====
     def _push_target_batch(self, target_left_list, target_right_list):
@@ -318,7 +390,7 @@ class ArmSlaveRos():
                       
                 return [fig_l_xyz, fig_l_rpy, fig_r_xyz, fig_r_rpy]
 
-            # 自动刷新，每 0.1s (10Hz)
+            # 自动刷新，每 0.5s (2Hz)
             demo.queue(concurrency_count=1)
             demo.load(
                 fn=build_figures,
@@ -336,12 +408,11 @@ class ArmSlaveRos():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Arm socket bridge")
     parser.add_argument("--enable-gradio", action="store_true", help="Enable Gradio visualization dashboard")
-    parser.add_argument("--queue-threshold", type=int, default=10, help="Max queue length before requesting more actions")
     parser.add_argument("--server-ip", type=str, default="192.168.77.58", help="VLA server IP")
     parser.add_argument("--server-port", type=int, default=57770, help="VLA server port")
     args = parser.parse_args()
 
-    arm = ArmSlaveRos(enable_gradio=args.enable_gradio, queue_threshold=args.queue_threshold)
+    arm = ArmSlaveRos(enable_gradio=args.enable_gradio)
     arm.setRos2Socket(args.server_ip, args.server_port)
     arm.start_async()
 
