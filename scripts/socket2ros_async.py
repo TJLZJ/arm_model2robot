@@ -65,6 +65,7 @@ class ArmSlaveRos():
             state_history_size=5,
             state_future_size=3,
             actions_factor=3,
+            mask_history_slave_states=False,
         ):
         # 禁用默认 SIGINT 处理，使用自定义两阶段退出
         rospy.init_node(nodeName, disable_signals=True)
@@ -76,6 +77,7 @@ class ArmSlaveRos():
         self.state_history_size = state_history_size
         self.state_future_size = state_future_size
         self.actions_factor = actions_factor
+        self.mask_history_slave_states = mask_history_slave_states
         
         self._sigint_count = 1 + int(enable_gradio)  # Gradio 模式下首次 Ctrl+C 不退出
 
@@ -232,6 +234,8 @@ class ArmSlaveRos():
                 if len(self.action_queue) < self._fetch_tick:
                     rospy.logwarn(f"Obs fetch: action queue length below threshold, {len(self.action_queue)} < {self._fetch_tick}")
                 obs_list = list(self.obs_queue)[-(self.state_history_size+1):]
+                if self.mask_history_slave_states:
+                    obs_list = obs_list[-1:] 
             else:
                 slave1EndPos, slave2EndPos = self.controller.arms_data()
                 obs_list = [{
@@ -269,15 +273,8 @@ class ArmSlaveRos():
         d1 = cmd["follow1_pos"]
         d2 = cmd["follow2_pos"]
 
-        if not self.action_queue:
-            d1_prev = obs["follow1_pos"][-1]
-            d2_prev = obs["follow2_pos"][-1]
-        else:
-            d1_prev, d2_prev = self.action_queue[-1][:2]
-        d1 = np.concatenate(([d1_prev], d1), axis=0)
-        d2 = np.concatenate(([d2_prev], d2), axis=0)
-        d1 = interpolates_actions(d1, self.actions_factor)
-        d2 = interpolates_actions(d2, self.actions_factor)
+        d1 = interpolates_actions(np.array(d1), self.actions_factor)
+        d2 = interpolates_actions(np.array(d2), self.actions_factor)
         d1 = d1[1:]
         d2 = d2[1:]
         # todo: 插值至所需动作数
@@ -410,9 +407,13 @@ if __name__ == '__main__':
     parser.add_argument("--enable-gradio", action="store_true", help="Enable Gradio visualization dashboard")
     parser.add_argument("--server-ip", type=str, default="192.168.77.58", help="VLA server IP")
     parser.add_argument("--server-port", type=int, default=57770, help="VLA server port")
+    parser.add_argument("--mask-history-slave-states", action="store_true", help="Mask history slave states in observation")
     args = parser.parse_args()
 
-    arm = ArmSlaveRos(enable_gradio=args.enable_gradio)
+    arm = ArmSlaveRos(
+        enable_gradio=args.enable_gradio, 
+        mask_history_slave_states=args.mask_history_slave_states
+        )
     arm.setRos2Socket(args.server_ip, args.server_port)
     arm.start_async()
 
