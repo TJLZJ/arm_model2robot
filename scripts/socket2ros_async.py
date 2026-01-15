@@ -189,7 +189,7 @@ class ArmSlaveRos():
             if self.action_queue:
                 action = self.action_queue.popleft()
         if action is None:
-            if not self._first_recv:
+            if not self._first_recv and self.state_future_size > 0:
                 rospy.logwarn("Action queue empty at exec tick")
             return
 
@@ -408,12 +408,18 @@ if __name__ == '__main__':
     parser.add_argument("--server-ip", type=str, default="192.168.77.58", help="VLA server IP")
     parser.add_argument("--server-port", type=int, default=57770, help="VLA server port")
     parser.add_argument("--mask-history-slave-states", action="store_true", help="Mask history slave states in observation")
+    parser.add_argument("--state-history-size", type=int, default=5, help="Number of historical states to include in observation")
+    parser.add_argument("--state-future-size", type=int, default=3, help="Number of future states to predict")
+    parser.add_argument("--actions-factor", type=int, default=3, help="Action interpolation factor")
     args = parser.parse_args()
 
     arm = ArmSlaveRos(
         enable_gradio=args.enable_gradio, 
-        mask_history_slave_states=args.mask_history_slave_states
-        )
+        mask_history_slave_states=args.mask_history_slave_states, 
+        state_history_size=args.state_history_size,
+        state_future_size=args.state_future_size,
+        actions_factor=args.actions_factor,
+    )
     arm.setRos2Socket(args.server_ip, args.server_port)
     arm.start_async()
 
