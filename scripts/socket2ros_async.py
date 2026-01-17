@@ -62,8 +62,9 @@ class ArmSlaveRos():
             self, 
             nodeName="ArmSlaveNode", 
             enable_gradio=False, 
-            state_history_size=5,
-            state_future_size=3,
+            state_history_size=0,
+            state_future_size=0,
+            state_step=1,
             actions_factor=3,
             mask_history_slave_states=False,
         ):
@@ -76,6 +77,7 @@ class ArmSlaveRos():
         self.enable_gradio = enable_gradio
         self.state_history_size = state_history_size
         self.state_future_size = state_future_size
+        self.state_step = state_step
         self.actions_factor = actions_factor
         self.mask_history_slave_states = mask_history_slave_states
         
@@ -87,7 +89,7 @@ class ArmSlaveRos():
         self._queue_lock = threading.Lock()
         self._fetch_lock = threading.Lock()  # 控制仅一次外部请求
         self._fetching = False
-        self._fetch_tick = actions_factor * state_future_size  # 当 action_queue 长度等于此值时触发获取
+        self._fetch_tick = actions_factor * state_future_size * state_step  # 当 action_queue 长度等于此值时触发获取
         self._first_recv = True
 
         # 定时器占位（在 start_async 中创建）
@@ -233,7 +235,7 @@ class ArmSlaveRos():
             if not self._first_recv:
                 if len(self.action_queue) < self._fetch_tick:
                     rospy.logwarn(f"Obs fetch: action queue length below threshold, {len(self.action_queue)} < {self._fetch_tick}")
-                obs_list = list(self.obs_queue)[-(self.state_history_size+1):]
+                obs_list = list(self.obs_queue)[-(self.state_history_size * self.state_step + 1)::self.state_step]
                 if self.mask_history_slave_states:
                     obs_list = obs_list[-1:] 
             else:
@@ -408,8 +410,9 @@ if __name__ == '__main__':
     parser.add_argument("--server-ip", type=str, default="192.168.77.58", help="VLA server IP")
     parser.add_argument("--server-port", type=int, default=57770, help="VLA server port")
     parser.add_argument("--mask-history-slave-states", action="store_true", help="Mask history slave states in observation")
-    parser.add_argument("--state-history-size", type=int, default=5, help="Number of historical states to include in observation")
-    parser.add_argument("--state-future-size", type=int, default=3, help="Number of future states to predict")
+    parser.add_argument("--state-history-size", type=int, default=0, help="Number of historical states to include in observation")
+    parser.add_argument("--state-future-size", type=int, default=0, help="Number of future states to predict")
+    parser.add_argument("--state-step", type=int, default=1, help="Step size between states in observation")
     parser.add_argument("--actions-factor", type=int, default=3, help="Action interpolation factor")
     args = parser.parse_args()
 
@@ -418,6 +421,7 @@ if __name__ == '__main__':
         mask_history_slave_states=args.mask_history_slave_states, 
         state_history_size=args.state_history_size,
         state_future_size=args.state_future_size,
+        state_step=args.state_step,
         actions_factor=args.actions_factor,
     )
     arm.setRos2Socket(args.server_ip, args.server_port)
