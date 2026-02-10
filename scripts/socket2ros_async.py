@@ -92,6 +92,11 @@ class ArmSlaveRos():
         self._fetch_tick = actions_factor * state_future_size * state_step  # 当 action_queue 长度等于此值时触发获取
         self._first_recv = True
 
+        self._server_ip = None
+        self._server_port = None
+        self._socket_connected = False
+        self._running_mode_prev = rospy.get_param("/running_mode", 1)
+
         # 定时器占位（在 start_async 中创建）
         self._exec_timer = None
         self._filler_timer = None
@@ -115,10 +120,54 @@ class ArmSlaveRos():
         signal.signal(signal.SIGINT, self._handle_sigint)
 
     def setRos2Socket(self, TCP_IP='192.168.1.53', TCP_PORT=57750):
-        self.socket_ = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.socket_.setblocking(True) # communication blocking
-        self.socket_.connect((TCP_IP, TCP_PORT))
-        time.sleep(1)
+        self._server_ip = TCP_IP
+        self._server_port = TCP_PORT
+        self._connect_socket()
+
+    def _connect_socket(self):
+        if self._socket_connected:
+            return
+        if self._server_ip is None or self._server_port is None:
+            rospy.logwarn("Server IP/port not set, cannot connect socket")
+            return
+        try:
+            self.socket_ = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.socket_.setblocking(True) # communication blocking
+            self.socket_.connect((self._server_ip, self._server_port))
+            time.sleep(1)
+            self._socket_connected = True
+            rospy.loginfo("Socket connected to %s:%s", self._server_ip, self._server_port)
+        except Exception as exc:
+            rospy.logwarn("Socket connect failed: %s", exc)
+            self._socket_connected = False
+
+    def _disconnect_socket(self):
+        if not self._socket_connected:
+            return
+        try:
+            self.socket_.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self.socket_.close()
+        except Exception:
+            pass
+        self._socket_connected = False
+        rospy.loginfo("Socket disconnected")
+
+    def _handle_running_mode_transition(self, current_mode):
+        prev_mode = self._running_mode_prev
+        if prev_mode != 1 and current_mode == 1:
+            rospy.loginfo("Running mode switched to 1, reconnecting socket")
+            self._disconnect_socket()
+            self._connect_socket()
+            self.action_queue.clear()
+            self.obs_queue.clear()
+            self._first_recv = True
+        elif prev_mode == 1 and current_mode != 1:
+            rospy.loginfo("Running mode left 1, disconnecting socket")
+            self._disconnect_socket()
+        self._running_mode_prev = current_mode
 
     def recv_all(self, count):
         print('count:', count)
@@ -190,6 +239,10 @@ class ArmSlaveRos():
                 })
             if self.action_queue:
                 action = self.action_queue.popleft()
+        
+        if rospy.get_param("/running_mode", 1) != 1:
+            return
+        
         if action is None:
             if not self._first_recv and self.state_future_size > 0:
                 rospy.logwarn("Action queue empty at exec tick")
@@ -209,6 +262,11 @@ class ArmSlaveRos():
             self._push_actual_sample(actual_left=actual_left, actual_right=actual_right)
 
     def _filler_cb(self, event):
+        current_mode = rospy.get_param("/running_mode", 1)
+        self._handle_running_mode_transition(current_mode)
+        if current_mode != 1 or not self._socket_connected:
+            return 
+        
         # 若队列长度不足，尝试触发一次获取（放到后台线程，避免阻塞）
         with self._queue_lock:
             qlen = len(self.action_queue)
