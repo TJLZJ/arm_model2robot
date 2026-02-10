@@ -53,8 +53,9 @@ def main():
         pub2.publish(_to_msg(pose2))
         rate.sleep()
 
-    pub1.publish(_to_msg([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) # close gripper
-    pub2.publish(_to_msg([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) # close gripper
+    target[6] = 0.0  # Close gripper
+    pub1.publish(_to_msg(target)) # close gripper
+    pub2.publish(_to_msg(target)) # close gripper
 
     rospy.loginfo("reset_arm complete.")
 
