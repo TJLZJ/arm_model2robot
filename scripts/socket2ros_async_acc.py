@@ -109,6 +109,10 @@ class ArmSlaveRos():
             'k': 120,
             'l': 180
         }
+        # 按键状态跟踪 - 防止重复触发
+        self._pressed_keys = set()
+        self._last_update_time = 0
+        self._update_debounce = 0.1  # 100ms 防抖延迟
 
         # 定时器占位（在 start_async 中创建）
         self._exec_timer = None
@@ -135,13 +139,23 @@ class ArmSlaveRos():
     def _update_exec_frequency(self, new_frequency):
         """在运行时更新执行定时器频率"""
         with self._frequency_lock:
+            # 检查是否真的需要更新
             if self.current_frequency == new_frequency:
                 return
+
+            # 防抖检查
+            current_time = time.time()
+            if current_time - self._last_update_time < self._update_debounce:
+                return
+
+            # 更新频率
+            old_frequency = self.current_frequency
             if self._exec_timer is not None:
                 self._exec_timer.shutdown()
             self._exec_timer = rospy.Timer(rospy.Duration(1.0/new_frequency), self._exec_cb)
             self.current_frequency = new_frequency
-            rospy.loginfo(f"执行频率已更新为 {new_frequency}Hz")
+            self._last_update_time = current_time
+            rospy.loginfo(f"执行频率已更新: {old_frequency}Hz → {new_frequency}Hz")
 
     def _on_key_press(self, key):
         """处理按键按下事件"""
@@ -152,19 +166,32 @@ class ArmSlaveRos():
             else:
                 return
 
+            # 检查是否是我们关心的按键
             if key_char in self._key_mapping:
-                target_freq = self._key_mapping[key_char]
-                self._update_exec_frequency(target_freq)
+                # 只在按键首次按下时触发（防止重复触发）
+                if key_char not in self._pressed_keys:
+                    self._pressed_keys.add(key_char)
+                    target_freq = self._key_mapping[key_char]
+                    self._update_exec_frequency(target_freq)
         except Exception as e:
             rospy.logwarn(f"按键错误: {e}")
 
     def _on_key_release(self, key):
         """处理按键释放事件"""
         try:
-            # 在任何按键释放时恢复默认频率
+            # 处理 pynput 的 Key.char 和普通按键
             if hasattr(key, 'char') and key.char:
-                if key.char in self._key_mapping:
-                    self._update_exec_frequency(self.default_frequency)
+                key_char = key.char
+            else:
+                return
+
+            # 从按键集合中移除
+            if key_char in self._pressed_keys:
+                self._pressed_keys.remove(key_char)
+
+            # 当所有控制键都释放时，恢复默认频率
+            if key_char in self._key_mapping and len(self._pressed_keys) == 0:
+                self._update_exec_frequency(self.default_frequency)
         except Exception as e:
             rospy.logwarn(f"按键释放错误: {e}")
 
